@@ -1,0 +1,161 @@
+
+name: Raft Discord Sync
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '2-57/5 * * * *'
+
+permissions: {}
+
+concurrency:
+  group: raft-discord-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.DISCORD_MESSAGE_ID != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Update Discord message
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RAFT_SERVER_NAME: ${{ secrets.RAFT_SERVER_NAME }}
+          DISCORD_MESSAGE_ID: ${{ vars.DISCORD_MESSAGE_ID }}
+
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import json
+          import urllib.request
+          import urllib.error
+          from html.parser import HTMLParser
+          from datetime import datetime, timezone
+
+          webhook = os.environ["DISCORD_WEBHOOK_URL"].strip().rstrip("/")
+          server_name = os.environ["RAFT_SERVER_NAME"].strip()
+          message_id = os.environ["DISCORD_MESSAGE_ID"].strip()
+
+          server_url = "https://master.raftmodding.com/serverbrowser"
+
+          if not webhook or not server_name:
+              raise SystemExit("Missing required GitHub Secrets.")
+
+          class ServerTable(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.rows = []
+                  self.row = None
+                  self.cell = None
+
+              def handle_starttag(self, tag, attrs):
+                  if tag == "tr":
+                      self.row = []
+                  elif tag in ("td", "th") and self.row is not None:
+                      self.cell = []
+
+              def handle_data(self, data):
+                  if self.cell is not None:
+                      self.cell.append(data)
+
+              def handle_endtag(self, tag):
+                  if tag in ("td", "th") and self.cell is not None:
+                      self.row.append(" ".join("".join(self.cell).split()))
+                      self.cell = None
+                  elif tag == "tr" and self.row is not None:
+                      self.rows.append(self.row)
+                      self.row = None
+
+          request = urllib.request.Request(
+              server_url,
+              headers={"User-Agent": "RaftDiscordSync/1.0"}
+          )
+
+          with urllib.request.urlopen(request, timeout=30) as response:
+              html = response.read().decode("utf-8", errors="replace")
+
+          parser = ServerTable()
+          parser.feed(html)
+
+          code_pattern = r"\bRDS-[A-Z0-9]{4,}\b"
+
+          valid_rows = [
+              row for row in parser.rows
+              if len(row) >= 7 and re.search(code_pattern, row[-1], re.I)
+          ]
+
+          if not valid_rows:
+              raise SystemExit("Server listing unavailable or format changed.")
+
+          matches = [
+              row for row in valid_rows
+              if row[0].casefold() == server_name.casefold()
+          ]
+
+          if len(matches) > 1:
+              raise SystemExit("Multiple servers found with the same name.")
+
+          if matches:
+              server = matches[0]
+              code = re.search(code_pattern, server[-1], re.I).group(0)
+
+              fields = [
+                  {"name": "🟢 Estado", "value": "Online", "inline": True},
+                  {"name": "🔑 Código de acceso", "value": f"`{code}`", "inline": False},
+                  {"name": "👥 Jugadores", "value": server[1], "inline": True},
+                  {"name": "🎮 Modo de juego", "value": server[3], "inline": True},
+                  {"name": "⏱️ Uptime", "value": server[5], "inline": True}
+              ]
+
+              color = 3066993
+
+          else:
+              fields = [
+                  {"name": "⚠️ Estado", "value": "Servidor no encontrado en el listado."},
+                  {"name": "🔑 Código de acceso", "value": "No disponible"}
+              ]
+
+              color = 15105570
+
+          payload = {
+              "embeds": [{
+                  "title": "🛟 Raft Dedicated Server",
+                  "description": server_name,
+                  "color": color,
+                  "fields": fields,
+                  "footer": {
+                      "text": "Actualización automática | GitHub Actions"
+                  },
+                  "timestamp": datetime.now(timezone.utc).isoformat()
+              }],
+              "allowed_mentions": {"parse": []}
+          }
+
+          if message_id:
+              url = f"{webhook}/messages/{message_id}"
+              method = "PATCH"
+          else:
+              url = f"{webhook}?wait=true"
+              method = "POST"
+
+          discord_request = urllib.request.Request(
+              url,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "DiscordBot (https://github.com, 1.0)"
+              },
+              method=method
+          )
+
+          try:
+              with urllib.request.urlopen(discord_request, timeout=30):
+                  print("Discord message synchronized successfully.")
+          except urllib.error.HTTPError as error:
+              raise SystemExit(f"Discord HTTP error: {error.code}") from None
+          except urllib.error.URLError:
+              raise SystemExit("Could not connect to Discord.") from None
+          PY
